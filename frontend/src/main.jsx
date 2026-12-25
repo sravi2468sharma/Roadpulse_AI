@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet';
+import { geoJSON as createGeoJSON } from 'leaflet';
+import { CircleMarker, GeoJSON as LeafletGeoJSON, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import './styles.css';
+import './risk-map.css';
 import { getActionPlan, getDashboardSummary, getHealth, getInterventions, getLocation, getLocations, getModelMetrics, getNationalCauses, getNationalVulnerability, getPrediction, simulateInterventions, uploadData } from './services/api.ts';
+import { filterStateRegions, getStateFeatureStyle, joinStateRegionsToBoundaries, NO_DATA_COLOR, RISK_COLORS } from './services/state-map-data.js';
 
 const pages = [['overview', 'Overview'], ['map', 'Risk Map'], ['intelligence', 'Road Intelligence'], ['prediction', 'Prediction'], ['interventions', 'Interventions'], ['simulator', 'What-if Simulator'], ['action', 'Priority Action Plan'], ['upload', 'Data Upload'], ['model', 'Model Insights']];
-const riskColor = { Low: '#9be564', Medium: '#f2c94c', High: '#ff9c5c', Critical: '#ef6a6a' };
+const riskColor = RISK_COLORS;
 const fmt = (value, digits = 1) => typeof value === 'number' ? value.toFixed(digits) : value ?? '—';
+const formatCount = (value) => value == null || !Number.isFinite(Number(value)) ? '—' : Number(value).toLocaleString('en-IN');
 
 function Bars({ items = [], color = '#c9f277' }) {
   const max = Math.max(...items.map((item) => item.value || item.accidents || 0), 1);
@@ -27,6 +31,14 @@ function MapCenter({ locations }) {
   }, [locations, map]);
   return null;
 }
+function FitBoundaryBounds({ boundaryData }) {
+  const map = useMap();
+  useEffect(() => {
+    const bounds = createGeoJSON(boundaryData).getBounds();
+    if (bounds.isValid()) map.fitBounds(bounds, { padding: [24, 24] });
+  }, [boundaryData, map]);
+  return null;
+}
 
 function Overview({ summary, locations, select, open, nationalCauses, nationalVulnerability }) {
   const top = summary?.highest_risk_location;
@@ -35,17 +47,169 @@ function Overview({ summary, locations, select, open, nationalCauses, nationalVu
     return <div className="page-stack"><section className="national-context"><div><p className="eyebrow">NCRB ADSI 2023 / NATIONAL SUPPORTING CONTEXT</p><h3>National Cause & Vulnerability Context</h3><p>These figures are national-level supporting context and are not specific to the selected State/UT.</p></div><div className="national-cards"><div><span>LEADING CAUSE IN INDIA</span><b>{nationalCauses?.top_cause || 'Unavailable'}</b><small>{nationalCauses?.distribution?.[0]?.share_cases ?? '—'}% of cases</small></div><div><span>MOST VULNERABLE MODE IN INDIA</span><b>{nationalVulnerability?.most_vulnerable_mode || 'Unavailable'}</b><small>{nationalVulnerability?.distribution?.[0]?.death_share ?? '—'}% of deaths</small></div></div><div className="national-bars"><Bars items={(nationalCauses?.distribution || []).slice(0, 6).map((item) => ({ name: item.cause, value: item.share_cases }))} color="#ff9c5c" /><Bars items={(nationalVulnerability?.distribution || []).slice(0, 6).map((item) => ({ name: item.mode, value: item.death_share }))} color="#c9f277" /></div></section></div>;
 }
 
-function RiskMap({ locations, select, open }) {
+function RiskMap({ locations, select, open, isOfficial, search }) {
   const [filters, setFilters] = useState({ state: '', risk: '' });
+  const [boundaryState, setBoundaryState] = useState({ data: null, error: '' });
+  const [selectedRegionId, setSelectedRegionId] = useState(null);
   const states = [...new Set(locations.map((item) => item.state))].sort();
-  const filtered = locations.filter((item) => (!filters.state || item.state === filters.state) && (!filters.risk || item.risk_level === filters.risk));
+  const filtered = filterStateRegions(locations, { query: search, state: filters.state, risk: filters.risk });
   const mappable = filtered.filter((item) => {
     if (item.latitude == null || item.longitude == null || item.latitude === '' || item.longitude === '') return false;
     const lat = Number(item.latitude), lng = Number(item.longitude);
     return Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
   });
+  const joinedBoundaries = useMemo(
+    () => boundaryState.data ? joinStateRegionsToBoundaries(boundaryState.data, locations) : null,
+    [boundaryState.data, locations],
+  );
+  const visibleRegionIds = new Set(filtered.map((item) => item.id));
+  const mapKey = [...visibleRegionIds].sort().join('|');
+  const selectedRegion = filtered.find((item) => item.id === selectedRegionId);
   const hasCoordinates = mappable.length > 0;
-  return <div className="page-stack"><div className="page-title"><div><p className="eyebrow">{hasCoordinates ? 'GEOSPATIAL RISK VIEW' : 'STATE / UT RISK VIEW'}</p><h2>{hasCoordinates ? 'Risk Map' : 'Region Risk Ranking'}</h2><p>{hasCoordinates ? 'Live markers from the RoadPulse API.' : filtered.length && filtered.every((item) => item.latitude == null || item.longitude == null) ? 'No geographic coordinates are available for this dataset; showing a ranked geographic table.' : 'The official source has no coordinates; showing a ranked geographic table.'}</p></div><div className="filter-row"><select value={filters.state} onChange={(event) => setFilters({ ...filters, state: event.target.value })}><option value="">All states</option>{states.map((state) => <option key={state}>{state}</option>)}</select><select value={filters.risk} onChange={(event) => setFilters({ ...filters, risk: event.target.value })}><option value="">All risk levels</option>{['Critical', 'High', 'Medium', 'Low'].map((level) => <option key={level}>{level}</option>)}</select></div></div><section className="panel map-frame">{hasCoordinates ? <MapContainer center={[20.5937, 78.9629]} zoom={5} scrollWheelZoom className="leaflet-map"><TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><MapCenter locations={mappable} />{mappable.map((item) => <CircleMarker key={item.id} center={[Number(item.latitude), Number(item.longitude)]} radius={Math.max(8, Math.min(16, item.risk_score / 6))} pathOptions={{ color: riskColor[item.risk_level], fillColor: riskColor[item.risk_level], fillOpacity: .82 }} eventHandlers={{ click: () => select(item.id) }}><Popup><b>{item.road_name}</b><br />{item.district}, {item.state}<br /><strong>{item.risk_score} / 100 · {item.risk_level}</strong><br />{item.accidents} accidents · {item.fatalities} fatalities<br /><button className="popup-action" onClick={() => open(item.id)}>Analyze road</button></Popup></CircleMarker>)}</MapContainer> : <div className="region-table">{filtered.map((item) => <button className="rank-row" key={item.id} onClick={() => open(item.id)}><span><b>{item.state}</b><small>{item.year} · {item.accidents ?? '—'} accidents</small></span><RiskBadge level={item.risk_level} score={item.risk_score} /></button>)}</div>}<div className="map-legend">{Object.entries(riskColor).map(([level, color]) => <span key={level}><i style={{ background: color }} />{level}</span>)}</div></section><section className="panel compact-table"><div className="panel-head"><h3>Filtered regions</h3><span className="count">{filtered.length} results</span></div>{filtered.slice(0, 8).map((item) => <button className="rank-row" key={item.id} onClick={() => open(item.id)}><span><b>{item.road_name}</b><small>{item.state} / {item.district || 'State/UT'}</small></span><RiskBadge level={item.risk_level} score={item.risk_score} /></button>)}</section></div>;
+  const hasBoundaries = Boolean(isOfficial && joinedBoundaries?.featureCollection.features.length);
+  const legend = [
+    ['Low', RISK_COLORS.Low],
+    ['Moderate', RISK_COLORS.Medium],
+    ['High', RISK_COLORS.High],
+    ['Critical', RISK_COLORS.Critical],
+    ['No data', NO_DATA_COLOR],
+  ];
+
+  useEffect(() => {
+    if (!isOfficial) return undefined;
+    let active = true;
+    fetch(`${import.meta.env.BASE_URL}data/india-states.geojson`)
+      .then((response) => {
+        if (!response.ok) throw new Error(`Boundary request failed with HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((data) => {
+        if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features) || !data.features.length) {
+          throw new Error('The India boundary file is not a non-empty GeoJSON FeatureCollection');
+        }
+        if (active) setBoundaryState({ data, error: '' });
+      })
+      .catch((error) => {
+        if (active) setBoundaryState({ data: null, error: error.message || 'Unable to load India boundaries' });
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOfficial]);
+
+  const bindBoundaryInteractions = (feature, layer) => {
+    const { region, matchStatus } = feature.properties.roadpulse;
+    const name = feature.properties.shapeName || region?.state || 'Unknown State/UT';
+    const tooltip = document.createElement('div');
+    tooltip.className = 'state-map-tooltip';
+    const title = document.createElement('strong');
+    title.textContent = name;
+    tooltip.append(title);
+
+    if (region) {
+      const statistics = document.createElement('span');
+      statistics.textContent = `${formatCount(region.accidents)} accidents · ${region.year ?? '—'}`;
+      const risk = document.createElement('span');
+      risk.textContent = `Risk ${fmt(region.risk_score)} / 100 · ${region.risk_level}`;
+      tooltip.append(statistics, risk);
+      if (!visibleRegionIds.has(region.id)) {
+        const filteredLabel = document.createElement('span');
+        filteredLabel.textContent = 'Outside current filters';
+        tooltip.append(filteredLabel);
+      }
+    } else {
+      const unavailable = document.createElement('span');
+      unavailable.textContent = matchStatus === 'ambiguous'
+        ? 'Multiple official records match; statistics are not assigned'
+        : 'No matching official State/UT statistics';
+      tooltip.append(unavailable);
+    }
+
+    layer.bindTooltip(tooltip, { sticky: true, direction: 'top' });
+    layer.on({
+      mouseover: () => layer.setStyle({ weight: 2, color: '#eff4ef', fillOpacity: region ? 0.95 : 0.55 }),
+      mouseout: () => layer.setStyle(getStateFeatureStyle(feature, visibleRegionIds)),
+      click: () => {
+        if (region && visibleRegionIds.has(region.id)) {
+          setSelectedRegionId(region.id);
+          select(region.id);
+        }
+      },
+    });
+  };
+
+  return <div className="page-stack">
+    <div className="page-title">
+      <div>
+        <p className="eyebrow">{isOfficial ? 'OFFICIAL STATE / UT DATA' : hasCoordinates ? 'GEOSPATIAL RISK VIEW' : 'STATE / UT RISK VIEW'}</p>
+        <h2>{isOfficial ? 'India State/UT Risk Map' : hasCoordinates ? 'Risk Map' : 'Region Risk Ranking'}</h2>
+        <p>{isOfficial ? 'Aggregated State/UT accident risk; boundary shading does not represent accident locations.' : hasCoordinates ? 'Geographic locations from the RoadPulse API.' : 'No valid geographic coordinates; showing the ranked regions below.'}</p>
+      </div>
+      <div className="filter-row">
+        <select aria-label="Filter by State or Union Territory" value={filters.state} onChange={(event) => setFilters({ ...filters, state: event.target.value })}>
+          <option value="">All states / UTs</option>
+          {states.map((state) => <option key={state} value={state}>{state}</option>)}
+        </select>
+        <select aria-label="Filter by risk level" value={filters.risk} onChange={(event) => setFilters({ ...filters, risk: event.target.value })}>
+          <option value="">All risk levels</option>
+          {['Critical', 'High', 'Medium', 'Low'].map((level) => <option key={level} value={level}>{level === 'Medium' ? 'Moderate' : level}</option>)}
+        </select>
+      </div>
+    </div>
+
+    <section className="panel map-frame">
+      {hasBoundaries ? <MapContainer center={[22.5, 82]} zoom={4} minZoom={3} maxZoom={9} scrollWheelZoom className="leaflet-map">
+        <FitBoundaryBounds boundaryData={boundaryState.data} />
+        <LeafletGeoJSON
+          key={mapKey}
+          data={joinedBoundaries.featureCollection}
+          style={(feature) => getStateFeatureStyle(feature, visibleRegionIds)}
+          onEachFeature={bindBoundaryInteractions}
+          attribution='&copy; DataMeet India via geoBoundaries (CC BY 2.5 IN)'
+        />
+      </MapContainer> : !isOfficial && hasCoordinates ? <MapContainer center={[20.5937, 78.9629]} zoom={5} scrollWheelZoom className="leaflet-map">
+        <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+        <MapCenter locations={mappable} />
+        {mappable.map((item) => <CircleMarker key={item.id} center={[Number(item.latitude), Number(item.longitude)]} radius={Math.max(8, Math.min(16, item.risk_score / 6))} pathOptions={{ color: riskColor[item.risk_level], fillColor: riskColor[item.risk_level], fillOpacity: .82 }} eventHandlers={{ click: () => select(item.id) }}><Popup><b>{item.road_name}</b><br />{item.district}, {item.state}<br /><strong>{item.risk_score} / 100 · {item.risk_level}</strong><br />{item.accidents} accidents · {item.fatalities} fatalities<br /><button className="popup-action" onClick={() => open(item.id)}>Analyze road</button></Popup></CircleMarker>)}
+      </MapContainer> : <div className="map-fallback" role="status">
+        {isOfficial ? boundaryState.error
+          ? `India boundary data could not be loaded (${boundaryState.error}); showing the Region Risk Ranking below.`
+          : 'Loading India State/UT boundaries; the Region Risk Ranking remains available below.'
+          : 'No valid geographic coordinates are available; showing the Region Risk Ranking below.'}
+      </div>}
+      {(hasBoundaries || (!isOfficial && hasCoordinates)) && <div className={`map-legend${isOfficial ? ' choropleth-legend' : ''}`} aria-label="Risk map legend">
+        {legend.slice(0, isOfficial ? legend.length : 4).map(([level, color]) => <span key={level}><i style={{ background: color }} />{level}</span>)}
+      </div>}
+    </section>
+
+    {isOfficial && joinedBoundaries && (joinedBoundaries.unmatchedRegions.length > 0 || joinedBoundaries.unmatchedBoundaries.length > 0) && <p className="map-data-note">
+      Unmatched official regions: {joinedBoundaries.unmatchedRegions.map((item) => item.state).join(', ') || 'none'}.
+      {' '}Boundaries without statistics: {joinedBoundaries.unmatchedBoundaries.join(', ') || 'none'}.
+    </p>}
+
+    {selectedRegion && <section className="panel state-map-details" aria-live="polite">
+      <div className="panel-head">
+        <div><p className="eyebrow">SELECTED STATE / UT · {selectedRegion.year ?? 'YEAR UNAVAILABLE'}</p><h3>{selectedRegion.state}</h3></div>
+        <RiskBadge level={selectedRegion.risk_level} score={selectedRegion.risk_score} />
+      </div>
+      <div className="state-map-statistics">
+        <div><span>Accidents</span><b>{formatCount(selectedRegion.accidents)}</b></div>
+        <div><span>Fatalities</span><b>{formatCount(selectedRegion.fatalities)}</b></div>
+        <div><span>Injuries</span><b>{formatCount(selectedRegion.injuries)}</b></div>
+        <div><span>Risk score / 100</span><b>{fmt(selectedRegion.risk_score)}</b></div>
+        <div><span>Risk category</span><b>{selectedRegion.risk_level}</b></div>
+      </div>
+      <button className="action" onClick={() => open(selectedRegion.id)}>Open State/UT analysis →</button>
+    </section>}
+
+    <section className="panel compact-table">
+      <div className="panel-head"><h3>Region Risk Ranking</h3><span className="count">{filtered.length} results</span></div>
+      {filtered.length ? filtered.map((item) => <button className="rank-row" key={item.id} onClick={() => open(item.id)}>
+        <span><b>{item.road_name}</b><small>{item.state} / {item.district || 'State/UT'} · {item.year ?? '—'} · {item.accidents ?? '—'} accidents</small></span>
+        <RiskBadge level={item.risk_level} score={item.risk_score} />
+      </button>) : <p className="empty-inline">No State/UT records match the current search and filters.</p>}
+    </section>
+  </div>;
 }
 
 function NationalContext() {
@@ -83,7 +247,7 @@ function App() {
   const filteredSearch = search ? locations.filter((item) => `${item.road_name} ${item.state} ${item.district}`.toLowerCase().includes(search.toLowerCase())).slice(0, 5) : [];
   const run = (ids) => simulateInterventions(selected, ids).then(setSimulation).catch(() => setError('Unable to calculate scenario'));
   if (error) return <main className="app-error"><div><h2>{error}</h2><button className="action" onClick={() => { setError(''); load(); }}>Retry connection</button></div></main>;
-  return <div className="app-shell"><aside className="sidebar"><div className="brand"><h1>RoadPulse <span>AI</span></h1><p>Predict. Explain. Prevent. Prioritize.</p></div><nav>{pages.map(([id, label]) => <button className={page === id ? 'nav-item active' : 'nav-item'} key={id} onClick={() => setPage(id)}><span className={`nav-icon icon-${id}`} />{label}</button>)}</nav><div className="sidebar-foot"><i />{health?.status === 'ok' ? 'Backend connected' : 'Connecting'}<small>{summary?.data_label || 'LOADING DATA'}</small></div></aside><main className="main-content"><header className="topbar"><div><p className="eyebrow">ROAD SAFETY INTELLIGENCE / LIVE WORKSPACE</p><h2>{pages.find(([id]) => id === page)?.[1]}</h2></div><div className="global-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search road, district, state..." />{filteredSearch.length > 0 && <div className="search-results">{filteredSearch.map((item) => <button key={item.id} onClick={() => { setSearch(''); selectRoad(item.id); }}>{item.road_name}<small>{item.state} / {item.district}</small></button>)}</div>}</div></header>{page === 'overview' && <Overview summary={summary} locations={locations} open={selectRoad} />}{page === 'map' && <RiskMap locations={locations} select={setSelected} open={selectRoad} />}{page === 'intelligence' && <Intelligence detail={detail} prediction={prediction} openSimulator={() => setPage('simulator')} />}{page === 'prediction' && <Prediction detail={detail} prediction={prediction} />}{page === 'interventions' && <Interventions interventions={interventions} simulate={(ids) => { run(ids); setPage('simulator'); }} />}{page === 'simulator' && <Simulator locations={locations} selected={selected} detail={detail} interventions={interventions} simulation={simulation} run={run} />}{page === 'action' && <ActionPlan plan={plan} />}{page === 'upload' && <UploadPage summary={summary} refresh={load} />}{page === 'model' && <Model prediction={prediction} summary={summary} />}<footer className="app-footer">RoadPulse AI · Prototype planning tool · Scenario estimates are not causal guarantees</footer></main></div>;
+  return <div className="app-shell"><aside className="sidebar"><div className="brand"><h1>RoadPulse <span>AI</span></h1><p>Predict. Explain. Prevent. Prioritize.</p></div><nav>{pages.map(([id, label]) => <button className={page === id ? 'nav-item active' : 'nav-item'} key={id} onClick={() => setPage(id)}><span className={`nav-icon icon-${id}`} />{label}</button>)}</nav><div className="sidebar-foot"><i />{health?.status === 'ok' ? 'Backend connected' : 'Connecting'}<small>{summary?.data_label || 'LOADING DATA'}</small></div></aside><main className="main-content"><header className="topbar"><div><p className="eyebrow">ROAD SAFETY INTELLIGENCE / LIVE WORKSPACE</p><h2>{pages.find(([id]) => id === page)?.[1]}</h2></div><div className="global-search"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search road, district, state..." />{filteredSearch.length > 0 && <div className="search-results">{filteredSearch.map((item) => <button key={item.id} onClick={() => { setSearch(''); selectRoad(item.id); }}>{item.road_name}<small>{item.state} / {item.district}</small></button>)}</div>}</div></header>{page === 'overview' && <Overview summary={summary} locations={locations} open={selectRoad} />}{page === 'map' && <RiskMap locations={locations} select={setSelected} open={selectRoad} isOfficial={summary?.data_mode === 'official'} search={search} />}{page === 'intelligence' && <Intelligence detail={detail} prediction={prediction} openSimulator={() => setPage('simulator')} />}{page === 'prediction' && <Prediction detail={detail} prediction={prediction} />}{page === 'interventions' && <Interventions interventions={interventions} simulate={(ids) => { run(ids); setPage('simulator'); }} />}{page === 'simulator' && <Simulator locations={locations} selected={selected} detail={detail} interventions={interventions} simulation={simulation} run={run} />}{page === 'action' && <ActionPlan plan={plan} />}{page === 'upload' && <UploadPage summary={summary} refresh={load} />}{page === 'model' && <Model prediction={prediction} summary={summary} />}<footer className="app-footer">RoadPulse AI · Prototype planning tool · Scenario estimates are not causal guarantees</footer></main></div>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);

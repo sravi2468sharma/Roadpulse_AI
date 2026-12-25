@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from backend.data_pipeline.normalize import wide_state_year_to_long
 from backend.data_pipeline.validate import validate_frame
+from backend.config import Settings
 from backend.main import app
 from backend.services.risk_service import risk_engine
 
@@ -127,3 +128,21 @@ def test_cors_allows_configured_frontend_and_rejects_other_origins():
     assert allowed.headers['access-control-allow-origin'] == 'http://localhost:5173'
     assert denied.status_code == 400
     assert 'access-control-allow-origin' not in denied.headers
+
+
+def test_production_frontend_origin_is_retained_when_allowed_origins_are_overridden():
+    configured = Settings(ALLOWED_ORIGINS=['https://admin.example'])
+    assert configured.cors_allowed_origins == [
+        'https://admin.example',
+        'https://roadpulse-ai-nine.vercel.app',
+    ]
+
+    allowed = client.options(
+        '/health',
+        headers={
+            'Origin': 'https://roadpulse-ai-nine.vercel.app',
+            'Access-Control-Request-Method': 'GET',
+        },
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers['access-control-allow-origin'] == 'https://roadpulse-ai-nine.vercel.app'

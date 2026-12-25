@@ -10,8 +10,10 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     HOST: str = '0.0.0.0'
     PORT: int = 8000
+    PRODUCTION_FRONTEND_ORIGIN: str = 'https://roadpulse-ai-nine.vercel.app'
     
     ALLOWED_ORIGINS: List[str] = [
+        'https://roadpulse-ai-nine.vercel.app',
         'http://localhost:5173',
         'http://127.0.0.1:5173',
         'http://localhost:3000',
@@ -35,5 +37,9 @@ class Settings(BaseSettings):
     class Config:
         env_file = '.env'
         extra = 'allow'
+
+    @property
+    def cors_allowed_origins(self) -> List[str]:
+        return list(dict.fromkeys([*self.ALLOWED_ORIGINS, self.PRODUCTION_FRONTEND_ORIGIN]))
 
 settings = Settings()

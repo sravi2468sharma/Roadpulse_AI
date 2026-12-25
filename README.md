@@ -30,7 +30,7 @@ The application helps users answer four questions:
 The React dashboard contains these views:
 
 - **Overview:** headline statistics, risk distribution, trend, and decision summary
-- **Risk Map:** map markers when coordinates exist, otherwise a State/UT risk ranking
+- **Risk Map:** official-data State/UT choropleth using administrative boundaries; point maps only when valid coordinates exist, with a ranking-table fallback
 - **Road Intelligence:** detailed risk factors, causes, vulnerable users, and trend
 - **Prediction:** future risk estimate and model signals
 - **Interventions:** ranked safety recommendations
@@ -286,7 +286,13 @@ Run backend tests from the repository root with the virtual environment active:
 pytest
 ```
 
-The tests cover health and data-status behavior, risk-level thresholds, official wide-table normalization, and validation behavior.
+The backend tests cover health and data-status behavior, risk-level thresholds, official wide-table normalization, and validation behavior. Frontend State/UT boundary matching, missing-data handling, choropleth styles, and filter logic can be checked with:
+
+```powershell
+cd frontend
+node --test tests/state-map-data.test.js
+npm run build
+```
 
 ## Troubleshooting
 
@@ -309,9 +315,9 @@ Raw files were found, but processed output has not been generated. Run:
 python -m backend.data_pipeline.process_data
 ```
 
-### The Risk Map shows a table instead of markers
+### The Risk Map shows the State/UT ranking table
 
-This is expected for official annual State/UT data without coordinates. The frontend switches to a geographic risk ranking rather than inventing map points.
+Official annual State/UT data has no accident locations. The Risk Map uses administrative boundary polygons for an aggregated choropleth and never invents accident points. If the boundary data cannot be loaded, the frontend keeps the Region Risk Ranking table available.
 
 ## Data And Usage Limitations
 
@@ -324,4 +330,4 @@ This is expected for official annual State/UT data without coordinates. The fron
 
 ## License And Source Attribution
 
-Refer to the repository and the source metadata in `data/metadata/sources.json` for the current project status and government dataset references. Source data remains subject to the terms of its original provider.
+Refer to the repository and the source metadata in `data/metadata/sources.json` for the current project status and government dataset references. The India State/UT boundary GeoJSON is from geoBoundaries GB Open, sourced from the DataMeet India community (boundary year 2011), under CC BY 2.5 IN: https://creativecommons.org/licenses/by/2.5/in/. The frontend displays this attribution on the map. Source data remains subject to the terms of its original provider.
