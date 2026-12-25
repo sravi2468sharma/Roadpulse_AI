@@ -105,3 +105,25 @@ def test_missing_coordinates_are_not_invented():
     cleaned = data_service._clean_and_enrich(frame)
     assert pd.isna(cleaned['latitude'].iloc[0])
     assert pd.isna(cleaned['longitude'].iloc[0])
+
+
+def test_cors_allows_configured_frontend_and_rejects_other_origins():
+    allowed = client.options(
+        '/health',
+        headers={
+            'Origin': 'http://localhost:5173',
+            'Access-Control-Request-Method': 'GET',
+        },
+    )
+    denied = client.options(
+        '/health',
+        headers={
+            'Origin': 'https://unapproved.example',
+            'Access-Control-Request-Method': 'GET',
+        },
+    )
+
+    assert allowed.status_code == 200
+    assert allowed.headers['access-control-allow-origin'] == 'http://localhost:5173'
+    assert denied.status_code == 400
+    assert 'access-control-allow-origin' not in denied.headers
