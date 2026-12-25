@@ -51,9 +51,12 @@ class RiskScoreEngine:
             }
 
         total_records = len(corridor_df)
-        total_accidents = int(corridor_df['accidents'].sum())
-        total_fatalities = int(corridor_df['fatalities'].sum())
-        total_injuries = int(corridor_df['injuries'].sum())
+        accidents = pd.to_numeric(corridor_df.get('accidents'), errors='coerce').fillna(0).clip(lower=0)
+        fatalities = pd.to_numeric(corridor_df.get('fatalities'), errors='coerce').fillna(0).clip(lower=0)
+        injuries = pd.to_numeric(corridor_df.get('injuries'), errors='coerce').fillna(0).clip(lower=0)
+        total_accidents = int(accidents.sum())
+        total_fatalities = int(fatalities.sum())
+        total_injuries = int(injuries.sum())
 
         # 1. Severity Raw
         severity_raw = (
@@ -76,17 +79,22 @@ class RiskScoreEngine:
         vru_score = vru_ratio * self.WEIGHT_VRU_EXPOSURE
 
         # 3. Hazardous Causes & Conditions
-        hazard_count = corridor_df['cause'].apply(lambda c: str(c).lower() in self.HIGH_HAZARD_CAUSES).sum()
+        hazard_count = corridor_df.get('cause', pd.Series('', index=corridor_df.index)).apply(lambda c: str(c).lower() in self.HIGH_HAZARD_CAUSES).sum()
         hazard_ratio = hazard_count / total_records if total_records > 0 else 0.0
         hazard_score = hazard_ratio * self.WEIGHT_HAZARD_CAUSES
 
         # 4. Temporal Night Risk (21:00 to 04:00)
-        night_count = corridor_df['hour'].apply(lambda h: h >= 21 or h <= 4).sum()
+        hours = pd.to_numeric(corridor_df.get('hour'), errors='coerce')
+        night_count = hours.apply(lambda h: pd.notna(h) and (h >= 21 or h <= 4)).sum()
         night_ratio = night_count / total_records if total_records > 0 else 0.0
         temporal_score = night_ratio * self.WEIGHT_TEMPORAL_NIGHT
 
         # 5. Trend Trajectory (YoY growth)
-        yearly_counts = corridor_df.groupby('year')['accidents'].sum().to_dict()
+        years_frame = corridor_df.copy()
+        years_frame['_accidents'] = accidents
+        years_frame['_year'] = pd.to_numeric(years_frame.get('year'), errors='coerce')
+        years_frame = years_frame.dropna(subset=['_year'])
+        yearly_counts = years_frame.groupby('_year')['_accidents'].sum().to_dict()
         years = sorted(yearly_counts.keys())
         if len(years) >= 2:
             first_half = yearly_counts.get(years[0], 1)

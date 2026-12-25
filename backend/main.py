@@ -150,13 +150,39 @@ def interventions(location_id: str):
 def simulate(request: SimulationRequest):
     try:
         if data_service.mode() == 'official':
-            base = official_service.region(request.location_id)['risk']['risk_score']
             assumptions = {'official_audit': 0.15, 'data_collection': 0.05, 'regional_enforcement': 0.10}
+            unknown = [item for item in request.intervention_ids if item not in assumptions]
+            if unknown:
+                raise HTTPException(status_code=400, detail=f"Unknown intervention IDs: {', '.join(sorted(set(unknown)))}")
+            base = official_service.region(request.location_id)['risk']['risk_score']
             reduction = 1
             for intervention_id in request.intervention_ids:
-                reduction *= 1 - assumptions.get(intervention_id, 0.02)
+                reduction *= 1 - assumptions[intervention_id]
             scenario = round(max(0, base * reduction), 1)
-            return {'location_id': request.location_id, 'current_risk': base, 'scenario_risk': scenario, 'estimated_reduction': round(base - scenario, 1), 'estimated_reduction_percent': round((base - scenario) / base * 100, 1) if base else 0, 'label': 'SCENARIO-BASED ESTIMATE', 'observed_data': 'Official annual State/UT accident totals', 'scenario_assumptions': assumptions, 'disclaimer': 'Scenario-based estimated impact. Not a guaranteed causal reduction.'}
+            difference = round(base - scenario, 1)
+            relative_change = round(difference / base * 100, 1) if base > 0 else 0.0
+            return {
+                'location_id': request.location_id,
+                'current_risk': base,
+                'original_risk_score': base,
+                'scenario_risk': scenario,
+                'improved_risk_score': scenario,
+                'risk_score_difference': difference,
+                'estimated_reduction': difference,
+                'estimated_reduction_percent': relative_change,
+                'relative_risk_score_change': relative_change,
+                'estimated_accident_impact': None,
+                'calculation_basis': 'Illustrative risk-score scenario: current 0-100 risk score * product(1 - selected fixed assumption).',
+                'assumptions': 'Official intervention values are fixed planning assumptions and are not accident-outcome estimates.',
+                'limitations': 'No intervention outcome dataset or accident-count causal model is used. Relative risk-score change is not an estimated percentage reduction in actual accidents.',
+                'label': 'SCENARIO-BASED ESTIMATE',
+                'observed_data': 'Official annual State/UT accident totals',
+                'scenario_assumptions': assumptions,
+                'disclaimer': 'Scenario-based estimated impact. Not a guaranteed causal reduction.'
+            }
+        unknown = [item for item in request.intervention_ids if item not in {x["id"] for x in mvp_service.interventions(request.location_id)} and not (item == "lighting_upgrade")]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown intervention IDs: {', '.join(sorted(set(unknown)))}")
         return mvp_service.simulate(request.location_id, request.intervention_ids)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Location not found") from error

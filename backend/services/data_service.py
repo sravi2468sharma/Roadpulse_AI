@@ -151,14 +151,14 @@ class DataService:
 
         # Coordinates
         if 'latitude' not in df.columns:
-            df['latitude'] = 20.5937
+            df['latitude'] = np.nan
         else:
-            df['latitude'] = pd.to_numeric(df['latitude'], errors='coerce').fillna(20.5937)
+            df['latitude'] = pd.to_numeric(df['latitude'], errors='coerce')
 
         if 'longitude' not in df.columns:
-            df['longitude'] = 78.9629
+            df['longitude'] = np.nan
         else:
-            df['longitude'] = pd.to_numeric(df['longitude'], errors='coerce').fillna(78.9629)
+            df['longitude'] = pd.to_numeric(df['longitude'], errors='coerce')
 
         # Assign location ID
         df['location_id'] = (df['road_name'].fillna('Unknown road') + '|' + df['road_segment'].fillna('Unknown segment')).apply(slugify_location)

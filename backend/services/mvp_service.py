@@ -3,12 +3,14 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import joblib
+from pathlib import Path
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder
 
+from backend.config import settings
 from backend.services.data_service import data_service
 from backend.services.risk_service import risk_engine
 
@@ -26,6 +28,28 @@ class MVPService:
     def __init__(self) -> None:
         self.model = None
         self.metrics: Dict[str, Any] = {"status": "not trained", "prototype": True}
+        self.model_status = "not loaded"
+        self._load_existing_model()
+
+    def _load_existing_model(self) -> None:
+        model_path = Path(settings.MODEL_FILE)
+        if not model_path.exists():
+            self.model_status = "artifact unavailable"
+            return
+        try:
+            artifact = joblib.load(model_path)
+            if not isinstance(artifact, tuple) or len(artifact) != 3:
+                self.model_status = "unsupported artifact format"
+                return
+            transformer, model, features = artifact
+            expected = ["year", "month", "hour", "road_category", "cause", "vehicle_type", "weather", "road_condition", "lighting_condition", "traffic_level"]
+            if features != expected:
+                self.model_status = "feature contract mismatch"
+                return
+            self.model = artifact
+            self.model_status = "artifact loaded"
+        except Exception:
+            self.model_status = "artifact load failed"
 
     def locations(self, filters: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
         frame = data_service.get_df().copy()
@@ -36,7 +60,12 @@ class MVPService:
         for location_id, group in frame.groupby("location_id"):
             risk = risk_engine.calculate_corridor_risk(location_id, group)
             first = group.iloc[0]
-            results.append({"id": location_id, "road_name": first.road_name, "road_segment": first.road_segment, "state": first.state, "district": first.district, "city": first.city, "road_category": first.road_category, "latitude": round(float(group.latitude.mean()), 6), "longitude": round(float(group.longitude.mean()), 6), "accidents": int(group.accidents.sum()), "fatalities": int(group.fatalities.sum()), "injuries": int(group.injuries.sum()), "risk_score": risk["risk_score"], "risk_level": risk["risk_level"]})
+            latitudes = pd.to_numeric(group.get("latitude"), errors="coerce")
+            longitudes = pd.to_numeric(group.get("longitude"), errors="coerce")
+            valid_coordinates = latitudes.notna() & longitudes.notna() & latitudes.between(-90, 90) & longitudes.between(-180, 180)
+            latitude = round(float(latitudes[valid_coordinates].mean()), 6) if valid_coordinates.any() else None
+            longitude = round(float(longitudes[valid_coordinates].mean()), 6) if valid_coordinates.any() else None
+            results.append({"id": location_id, "road_name": first.road_name, "road_segment": first.road_segment, "state": first.state, "district": first.district, "city": first.city, "road_category": first.road_category, "latitude": latitude, "longitude": longitude, "accidents": int(group.accidents.sum()), "fatalities": int(group.fatalities.sum()), "injuries": int(group.injuries.sum()), "risk_score": risk["risk_score"], "risk_level": risk["risk_level"]})
         return sorted(results, key=lambda item: item["risk_score"], reverse=True)
 
     def location(self, location_id: str) -> Dict[str, Any]:
@@ -71,43 +100,91 @@ class MVPService:
         base = float(self.location(location_id)["risk"]["risk_score"])
         selected = [item for item in INTERVENTIONS if item["id"] in intervention_ids or (item["id"] == "street_lighting" and "lighting_upgrade" in intervention_ids)]
         ranked = {item["id"]: item for item in self.interventions(location_id)}
-        effectiveness = [item["effectiveness"] * (1.0 if ranked.get(item["id"], {}).get("matched_factors") else 0.1) for item in selected]
+        effective_assumptions = []
+        effectiveness = []
+        for item in selected:
+            matched = bool(ranked.get(item["id"], {}).get("matched_factors"))
+            assumed_effectiveness = item["effectiveness"] * (1.0 if matched else 0.1)
+            effectiveness.append(assumed_effectiveness)
+            effective_assumptions.append({
+                "id": item["id"],
+                "name": item["name"],
+                "fixed_catalog_assumption": item["effectiveness"],
+                "matched_location_factors": matched,
+                "effective_scenario_assumption": round(float(assumed_effectiveness), 4),
+            })
         reduction = 1 - np.prod([1 - value for value in effectiveness]) if effectiveness else 0
         scenario = round(max(0.0, min(100.0, base * (1 - reduction))), 1)
-        return {"location_id": location_id, "current_risk": base, "scenario_risk": scenario, "estimated_reduction": round(base - scenario, 1), "estimated_reduction_percent": round((base - scenario) / base * 100, 1) if base else 0, "interventions": selected, "label": "Scenario-Based Estimated Impact", "disclaimer": "These estimates support planning and comparison. They do not represent guaranteed accident reductions without validated intervention outcome data."}
+        difference = round(base - scenario, 1)
+        relative_change = round((difference / base * 100), 1) if base > 0 else 0.0
+        return {
+            "location_id": location_id,
+            "current_risk": base,
+            "original_risk_score": base,
+            "scenario_risk": scenario,
+            "improved_risk_score": scenario,
+            "estimated_reduction": difference,
+            "risk_score_difference": difference,
+            "estimated_reduction_percent": relative_change,
+            "relative_risk_score_change": relative_change,
+            "estimated_accident_impact": None,
+            "interventions": selected,
+            "effective_assumptions": effective_assumptions,
+            "calculation_basis": "Illustrative risk-score scenario: current 0-100 risk score * product(1 - effective assumption).",
+            "assumptions": "Fixed catalog values are illustrative; matched location factors use 100% of the catalog value and unmatched factors use 10%.",
+            "limitations": "No intervention outcome dataset or accident-count causal model is used. Relative risk-score change is not an estimated percentage reduction in actual accidents.",
+            "label": "Scenario-Based Estimated Impact",
+            "disclaimer": "These estimates support planning and comparison. They do not represent guaranteed accident reductions or validated accident-count impacts."
+        }
 
     def train(self) -> Dict[str, Any]:
-        frame = data_service.get_df().copy()
-        features = ["year", "month", "hour", "road_category", "cause", "vehicle_type", "weather", "road_condition", "lighting_condition", "traffic_level"]
-        frame["severity_target"] = frame.accidents + 3 * frame.injuries + 5 * frame.fatalities
-        numeric = ["year", "month", "hour"]
-        categorical = [column for column in features if column not in numeric]
-        transformer = ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), categorical)], remainder="passthrough")
-        x, y = transformer.fit_transform(frame[features]), frame["severity_target"]
-        x_train, x_test, y_train, y_test = train_test_split(x, y, test_size=0.25, random_state=42) if len(frame) >= 8 else (x, x, y, y)
-        model = RandomForestRegressor(n_estimators=120, random_state=42)
-        model.fit(x_train, y_train)
-        predictions = model.predict(x_test)
-        self.model = (transformer, model, features)
-        joblib.dump(self.model, "backend/ml/road_risk_rf.joblib")
-        self.metrics = {"task": "severity proxy regression", "prototype": True, "records": len(frame), "mae": round(float(mean_absolute_error(y_test, predictions)), 3), "rmse": round(float(mean_squared_error(y_test, predictions) ** 0.5), 3), "r2": round(float(r2_score(y_test, predictions)), 3) if len(y_test) > 1 else None}
-        return self.metrics
+        if self.model is None:
+            self._load_existing_model()
+        if self.model is None:
+            return {"task": "severity proxy regression", "status": "model unavailable", "prototype": True, "model_status": self.model_status}
+        return {"task": "severity proxy regression", "status": "existing artifact loaded", "prototype": True, "model_status": self.model_status, "retraining_performed": False}
 
     def prediction(self, location_id: str) -> Dict[str, Any]:
         detail = self.location(location_id)
         if self.model is None:
-            self.train()
+            self._load_existing_model()
         group = data_service.get_df().query("location_id == @location_id").copy()
-        transformer, model, features = self.model
-        predicted_raw = float(model.predict(transformer.transform(group[features])).mean())
-        observed = data_service.get_df().assign(severity_target=lambda frame: frame.accidents + 3 * frame.injuries + 5 * frame.fatalities).groupby("location_id")["severity_target"].mean()
-        predicted_component = min(35.0, max(0.0, predicted_raw / max(float(observed.max()), 1.0) * 35.0))
         components = detail["risk"]["component_scores"]
-        predicted_score = round(float(np.clip(predicted_component + sum(value for key, value in components.items() if key != "severity_frequency"), 0, 100)), 1)
+        model_output = None
+        if self.model is not None:
+            transformer, model, features = self.model
+            predicted_raw = float(model.predict(transformer.transform(group[features])).mean())
+            observed = data_service.get_df().assign(severity_target=lambda frame: frame.accidents + 3 * frame.injuries + 5 * frame.fatalities).groupby("location_id")["severity_target"].mean()
+            predicted_component = min(35.0, max(0.0, predicted_raw / max(float(observed.max()), 1.0) * 35.0))
+            predicted_score = round(float(np.clip(predicted_component + sum(value for key, value in components.items() if key != "severity_frequency"), 0, 100)), 1)
+            model_output = round(predicted_raw, 3)
+            model_explanation = "Existing artifact RandomForestRegressor output normalized to a 35-point severity component, then combined with rule-based corridor components."
+        else:
+            predicted_score = detail["risk"]["risk_score"]
+            model_explanation = "Severity model artifact unavailable or incompatible; output is the existing rule-based corridor risk score."
         years = detail["trend"]
         trend = "Increasing" if len(years) > 1 and years[-1]["accidents"] > years[-2]["accidents"] else "Decreasing" if len(years) > 1 and years[-1]["accidents"] < years[-2]["accidents"] else "Stable"
-        importance = sorted(zip(transformer.get_feature_names_out(), model.feature_importances_), key=lambda pair: pair[1], reverse=True)[:5]
-        return {"location_id": location_id, "current_risk": detail["risk"]["risk_score"], "predicted_risk": predicted_score, "predicted_level": risk_engine.classify_risk_level(predicted_score), "trend": trend, "model_type": "RandomForestRegressor severity proxy", "important_features": [{"feature": name, "importance": round(float(value), 4)} for name, value in importance], "metrics": self.metrics, "limitation": "Prototype estimate; normalized risk score is not an accident probability."}
+        importance = []
+        if self.model is not None:
+            transformer, model, features = self.model
+            importance = sorted(zip(transformer.get_feature_names_out(), model.feature_importances_), key=lambda pair: pair[1], reverse=True)[:5]
+        return {
+            "location_id": location_id,
+            "current_risk": detail["risk"]["risk_score"],
+            "predicted_risk": predicted_score,
+            "predicted_level": risk_engine.classify_risk_level(predicted_score),
+            "trend": trend,
+            "model_type": "RandomForestRegressor severity proxy" if self.model is not None else "Rule-based fallback",
+            "important_features": [{"feature": name, "importance": round(float(value), 4)} for name, value in importance],
+            "model_output": model_output,
+            "model_status": self.model_status,
+            "calculation_method": model_explanation,
+            "rule_contributions": components,
+            "inputs_considered": ["year", "month", "hour", "road_category", "cause", "vehicle_type", "weather", "road_condition", "lighting_condition", "traffic_level"] if self.model is not None else [],
+            "explainability_notice": "Global feature importance is descriptive and does not explain an individual prediction.",
+            "metrics": self.metrics,
+            "limitation": "Prototype estimate; normalized risk score is not an accident probability."
+        }
 
     def summary(self) -> Dict[str, Any]:
         frame, locations = data_service.get_df(), self.locations()

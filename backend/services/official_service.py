@@ -94,7 +94,20 @@ class OfficialService:
         maximum = max(float(comparable.groupby('state')['accidents'].sum().max()), 1.0)
         predicted_risk = round(float(np.clip((predicted or detail['accidents']) / maximum * 100, 0, 100)), 1)
         trend_label = 'Increasing' if len(trend) > 1 and trend[-1]['accidents'] > trend[-2]['accidents'] else 'Decreasing' if len(trend) > 1 and trend[-1]['accidents'] < trend[-2]['accidents'] else 'Stable'
-        return {'region_id': region_id, 'current_risk': detail['risk']['risk_score'], 'predicted_risk': predicted_risk, 'predicted_accidents': predicted, 'predicted_level': self._level(predicted_risk), 'trend': trend_label, 'model_type': 'Historical Trend Forecast', 'metrics': None, 'limitation': 'Historical trend forecast from official annual State/UT data; this is not an accident probability.'}
+        return {
+            'region_id': region_id,
+            'current_risk': detail['risk']['risk_score'],
+            'predicted_risk': predicted_risk,
+            'predicted_accidents': predicted,
+            'predicted_level': self._level(predicted_risk),
+            'trend': trend_label,
+            'model_type': 'Historical Trend Forecast',
+            'calculation_method': 'Last-two-year difference extrapolated one year, then normalized against the latest-year maximum State/UT accident total.',
+            'inputs_considered': ['state/UT', 'year', 'accidents', 'latest-year maximum State/UT accidents'],
+            'rule_contributions': detail['risk']['contribution_breakdown'],
+            'metrics': None,
+            'limitation': 'Historical trend forecast from official annual State/UT data; this is not an accident probability or a validated ML forecast.'
+        }
 
 
 official_service = OfficialService()
